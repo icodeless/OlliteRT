@@ -22,7 +22,6 @@ import android.os.Environment
 import android.os.StatFs
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
-import com.google.ai.edge.litertlm.Capabilities
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -349,8 +348,29 @@ object LiteRtEngineFactory {
 
     var supportsSpeculativeDecoding = false
     try {
-      Capabilities(modelPath).use {
-        supportsSpeculativeDecoding = it.hasSpeculativeDecodingSupport()
+      val modelInfoClass = try {
+        Class.forName("com.google.ai.edge.litertlm.ModelInfo")
+      } catch (_: ClassNotFoundException) {
+        null
+      }
+      if (modelInfoClass != null) {
+        val fromMethod = modelInfoClass.getMethod("from", String::class.java)
+        val info = fromMethod.invoke(null, modelPath)
+        if (info is AutoCloseable) {
+          info.use {
+            val hasSpecMethod = it.javaClass.getMethod("hasSpeculativeDecodingSupport")
+            supportsSpeculativeDecoding = hasSpecMethod.invoke(it) as? Boolean ?: false
+          }
+        }
+      } else {
+        val capClass = Class.forName("com.google.ai.edge.litertlm.Capabilities")
+        val capInstance = capClass.getConstructor(String::class.java).newInstance(modelPath)
+        if (capInstance is AutoCloseable) {
+          capInstance.use {
+            val hasSpecMethod = capClass.getMethod("hasSpeculativeDecodingSupport")
+            supportsSpeculativeDecoding = hasSpecMethod.invoke(it) as? Boolean ?: false
+          }
+        }
       }
     } catch (e: Exception) {
       Log.w(TAG, "Capabilities probe failed for '${model.name}': ${e.message}")
