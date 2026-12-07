@@ -36,6 +36,7 @@ private const val KEY_SHOW_MODEL_RECOMMENDATIONS = "show_model_recommendations"
 private const val KEY_WARMUP_ENABLED = "warmup_enabled"
 private const val KEY_EAGER_VISION_INIT = "eager_vision_init"
 private const val KEY_AUDIO_GPU_ACCELERATION = "audio_gpu_acceleration"
+private const val KEY_GPU_ACTIVATION_PRECISION = "gpu_activation_precision"
 private const val KEY_CUSTOM_PROMPTS_ENABLED = "custom_prompts_enabled"
 private const val KEY_AUTO_TRUNCATE_HISTORY = "auto_truncate_history"
 private const val KEY_AUTO_TRIM_PROMPTS = "auto_trim_prompts"
@@ -123,9 +124,13 @@ object ServerPrefs {
   // ── Pref declarations (grouped by concern) ─────────────────────────────
 
   // Model Config
+  const val GPU_ACTIVATION_FLOAT32 = "float32"
+  const val GPU_ACTIVATION_FLOAT16 = "float16"
+
   private val WARMUP_ENABLED = BoolPref(KEY_WARMUP_ENABLED, true)
   private val EAGER_VISION_INIT = BoolPref(KEY_EAGER_VISION_INIT, false)
   private val AUDIO_GPU_ACCELERATION = BoolPref(KEY_AUDIO_GPU_ACCELERATION, false)
+  private val GPU_ACTIVATION_PRECISION = StringPref(KEY_GPU_ACTIVATION_PRECISION, GPU_ACTIVATION_FLOAT32)
   private val CUSTOM_PROMPTS_ENABLED = BoolPref(KEY_CUSTOM_PROMPTS_ENABLED, false)
   private val AUTO_TRUNCATE_HISTORY = BoolPref(KEY_AUTO_TRUNCATE_HISTORY, false)
   private val AUTO_TRIM_PROMPTS = BoolPref(KEY_AUTO_TRIM_PROMPTS, false)
@@ -245,6 +250,25 @@ object ServerPrefs {
 
   fun isSchemaInjectionToolCalling(context: Context): Boolean = get(context, SCHEMA_INJECTION_TOOL_CALLING)
   fun setSchemaInjectionToolCalling(context: Context, enabled: Boolean) = set(context, SCHEMA_INJECTION_TOOL_CALLING, enabled)
+
+  /**
+   * GPU activation precision for LiteRT-LM GPU engines: [GPU_ACTIVATION_FLOAT32] (default,
+   * eliminates FP16 digit corruption on Gemma 4) or [GPU_ACTIVATION_FLOAT16] (lower GPU RAM,
+   * allows full 32K KV cache).
+   */
+  fun getGpuActivationPrecision(context: Context): String {
+    val raw = get(context, GPU_ACTIVATION_PRECISION).trim().lowercase(java.util.Locale.US)
+    return if (raw == GPU_ACTIVATION_FLOAT16) GPU_ACTIVATION_FLOAT16 else GPU_ACTIVATION_FLOAT32
+  }
+
+  fun setGpuActivationPrecision(context: Context, precision: String) {
+    val normalized = if (precision.trim().equals(GPU_ACTIVATION_FLOAT16, ignoreCase = true)) {
+      GPU_ACTIVATION_FLOAT16
+    } else {
+      GPU_ACTIVATION_FLOAT32
+    }
+    set(context, GPU_ACTIVATION_PRECISION, normalized)
+  }
 
   fun isShowModelRecommendations(context: Context): Boolean = get(context, SHOW_MODEL_RECOMMENDATIONS)
   fun setShowModelRecommendations(context: Context, enabled: Boolean) = set(context, SHOW_MODEL_RECOMMENDATIONS, enabled)

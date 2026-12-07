@@ -32,6 +32,7 @@ import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ToolProvider
+import com.google.ai.edge.litertlm.ActivationDataType
 import com.ollitert.llm.server.R
 import com.ollitert.llm.server.common.cleanUpLiteRtErrorMessage
 import com.ollitert.llm.server.common.ServerMetrics
@@ -331,7 +332,12 @@ object LiteRtEngineFactory {
         "audioGpuAccel=${ServerPrefs.isAudioGpuAccelerationEnabled(context)}",
     )
 
-    fun engineConfigFor(backend: Backend, vision: Backend, contextTokens: Int) = EngineConfig(
+    fun engineConfigFor(
+      backend: Backend,
+      vision: Backend,
+      contextTokens: Int,
+      activationDataType: ActivationDataType? = null,
+    ) = EngineConfig(
       modelPath = modelPath,
       backend = backend,
       visionBackend = if (effectiveSupportImage) vision else null,
@@ -344,6 +350,7 @@ object LiteRtEngineFactory {
         if (modelPath.startsWith("/data/local/tmp"))
           context.getExternalFilesDir(null)?.absolutePath
         else null,
+      activationDataType = activationDataType,
     )
 
     var supportsSpeculativeDecoding = false
@@ -383,17 +390,36 @@ object LiteRtEngineFactory {
       ModelCapability.SPECULATIVE_DECODING in model.capabilities &&
       specDecUserEnabled
 
+    val gpuPrecisionPref = ServerPrefs.getGpuActivationPrecision(context)
+    val preferFloat32Gpu = gpuPrecisionPref == ServerPrefs.GPU_ACTIVATION_FLOAT32
+    // FP32 KV-cache doubles GPU KGSL memory; capping FP32 context at 16K keeps ~12K words of
+    // live conversation history while staying safely below HyperOS's 4 GB KGSL watchdog.
+    val maxFloat32GpuContextTokens = 16_384
+    val float32CandidateTiers = capacityPlan.candidateTiers
+      .filter { it <= maxFloat32GpuContextTokens }
+      .ifEmpty { listOf(capacityPlan.candidateTiers.last().coerceAtMost(maxFloat32GpuContextTokens)) }
+
     val backendAttempts = buildList {
-      add(preferredBackend to visionBackend)
+      if (preferredBackend is Backend.GPU) {
+        if (preferFloat32Gpu) {
+          add(Triple(preferredBackend, visionBackend, ActivationDataType.FLOAT32 as ActivationDataType?))
+          add(Triple(preferredBackend, visionBackend, null as ActivationDataType?))
+        } else {
+          add(Triple(preferredBackend, visionBackend, null as ActivationDataType?))
+        }
+      } else {
+        add(Triple(preferredBackend, visionBackend, null as ActivationDataType?))
+      }
       if (preferredBackend is Backend.GPU && canFallbackToCpu) {
-        add(Backend.CPU() to Backend.CPU())
+        add(Triple(Backend.CPU(), Backend.CPU(), null as ActivationDataType?))
       }
     }
     var lastFailure: Throwable? = null
     var successfulBackend: Backend? = null
+    var successfulActivationType: ActivationDataType? = null
     var successfulContext = 0
 
-    for ((backend, vision) in backendAttempts) {
+    for ((backend, vision, activationDataType) in backendAttempts) {
       if (backend is Backend.CPU && preferredBackend is Backend.GPU) {
         Log.w(TAG, "GPU initialization failed or was unavailable, retrying with CPU backend")
         ServerMetrics.onCpuFallbackStarted()
@@ -404,10 +430,15 @@ object LiteRtEngineFactory {
           category = EventCategory.MODEL,
         )
       }
-      for (contextTokens in capacityPlan.candidateTiers) {
+      val tiersForAttempt = if (backend is Backend.GPU && activationDataType == ActivationDataType.FLOAT32) {
+        float32CandidateTiers
+      } else {
+        capacityPlan.candidateTiers
+      }
+      for (contextTokens in tiersForAttempt) {
         try {
           model.instance = initEngineWithConversation(
-            engineConfig = engineConfigFor(backend, vision, contextTokens),
+            engineConfig = engineConfigFor(backend, vision, contextTokens, activationDataType),
             enableSpeculativeDecoding = enableSpeculativeDecoding && backend !is Backend.CPU,
             enableConversationConstrainedDecoding = enableConversationConstrainedDecoding,
             topK = topK,
@@ -419,16 +450,17 @@ object LiteRtEngineFactory {
             initialMessages = initialMessages,
           )
           successfulBackend = backend
+          successfulActivationType = activationDataType
           successfulContext = contextTokens
           break
         } catch (attemptFailure: Throwable) {
           lastFailure = attemptFailure
           model.instance = null
           Log.w(TAG, "Engine init failed for '${model.name}' on " +
-            "${backend::class.simpleName} context=$contextTokens: " +
+            "${backend::class.simpleName} activation=${activationDataType?.name ?: "FLOAT16_DEFAULT"} context=$contextTokens: " +
             "[${attemptFailure::class.simpleName}] ${attemptFailure.message}")
           RequestLogStore.addEvent(
-            "Engine init failed backend=${backend::class.simpleName} context=$contextTokens: " +
+            "Engine init failed backend=${backend::class.simpleName} activation=${activationDataType?.name ?: "FLOAT16_DEFAULT"} context=$contextTokens: " +
               attemptFailure.message?.take(LOG_ERROR_PREVIEW_SHORT_CHARS),
             level = LogLevel.WARNING,
             modelName = model.name,
@@ -479,6 +511,7 @@ object LiteRtEngineFactory {
       tier = successfulContext,
     )
     Log.i(TAG, "Engine initialized successfully on ${backend::class.simpleName} for '${model.name}' " +
+      "activation=${successfulActivationType?.name ?: "FLOAT16_DEFAULT"} " +
       "context=$successfulContext source=${model.engineContextSource} " +
       "(speculative_decoding=${enableSpeculativeDecoding && backend !is Backend.CPU})")
     RequestLogStore.addEvent(
